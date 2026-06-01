@@ -1,0 +1,309 @@
+# Reusable CI workflow — deploy this file to {org}/.github/.github/workflows/ci.yml
+#
+# Consumer repos call this with a 5-line shim:
+#
+#   uses: {org}/.github/.github/workflows/ci.yml@{sha}
+#   with:
+#     language: go        # or: node
+#
+# Supported inputs and their defaults are documented in the `workflow_call` block below.
+
+name: CI
+
+on:
+  workflow_call:
+    inputs:
+      language:
+        description: 'Primary language: go | node'
+        required: true
+        type: string
+
+      go_version:
+        description: 'Go toolchain version (e.g. 1.24)'
+        required: false
+        type: string
+        default: '1.24'
+
+      node_version:
+        description: 'Node.js version (e.g. 22)'
+        required: false
+        type: string
+        default: '22'
+
+      package_manager:
+        description: 'Node package manager: npm | yarn | pnpm'
+        required: false
+        type: string
+        default: 'npm'
+
+      working_directory:
+        description: 'Project root within the repo (default: repo root)'
+        required: false
+        type: string
+        default: '.'
+
+      lint_command:
+        description: 'Override the default lint command (leave empty for language default)'
+        required: false
+        type: string
+        default: ''
+
+      test_command:
+        description: 'Override the default test command (leave empty for language default)'
+        required: false
+        type: string
+        default: ''
+
+      build_command:
+        description: 'Override the default build command (leave empty for language default)'
+        required: false
+        type: string
+        default: ''
+
+      nix_check:
+        description: 'Run `nix flake check` to verify the Nix dev shell (requires nixpkgs in flake.nix)'
+        required: false
+        type: boolean
+        default: false
+
+    secrets:
+      GOPRIVATE_TOKEN:
+        description: 'GitHub PAT scoped to `repo` for private Go module access (sets GONOSUMCHECK/GOPRIVATE)'
+        required: false
+
+jobs:
+  # ── Nix flake check ────────────────────────────────────────────────────────
+  nix-check:
+    name: Nix Flake Check
+    runs-on: ubuntu-24.04
+    if: ${{ inputs.nix_check }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@8aa03977d8d733052d78f4e008a241fd1dbf36b3 # v31
+        with:
+          nix_path: nixpkgs=channel:nixos-unstable
+
+      - name: nix flake check
+        run: nix flake check --no-build
+
+  # ── Lint ────────────────────────────────────────────────────────────────────
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_directory }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      # ── Go ─────────────────────────────────────────────────────────────────
+      - name: Set up Go
+        if: ${{ inputs.language == 'go' }}
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: ${{ inputs.go_version }}
+          cache: true
+          cache-dependency-path: ${{ inputs.working_directory }}/go.sum
+
+      - name: Configure Go private module access
+        if: ${{ inputs.language == 'go' && secrets.GOPRIVATE_TOKEN != '' }}
+        run: |
+          git config --global url."https://x-access-token:${{ secrets.GOPRIVATE_TOKEN }}@github.com/".insteadOf "https://github.com/"
+
+      - name: golangci-lint (default)
+        if: ${{ inputs.language == 'go' && inputs.lint_command == '' }}
+        uses: golangci/golangci-lint-action@82606bf257cbaff209d206a39f5134f0cfbfd2ee # v9.2.1
+        with:
+          version: v2.1.0
+          working-directory: ${{ inputs.working_directory }}
+
+      - name: Lint (Go override)
+        if: ${{ inputs.language == 'go' && inputs.lint_command != '' }}
+        run: ${{ inputs.lint_command }}
+
+      # ── Node ───────────────────────────────────────────────────────────────
+      - name: Set up Node
+        if: ${{ inputs.language == 'node' }}
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: ${{ inputs.package_manager }}
+
+      - name: Install Node dependencies
+        if: ${{ inputs.language == 'node' }}
+        run: |
+          case "${{ inputs.package_manager }}" in
+            npm)  npm ci ;;
+            yarn) yarn install --frozen-lockfile ;;
+            pnpm) pnpm install --frozen-lockfile ;;
+          esac
+
+      - name: Lint (Node default)
+        if: ${{ inputs.language == 'node' && inputs.lint_command == '' }}
+        run: npm run lint --if-present
+
+      - name: Lint (Node override)
+        if: ${{ inputs.language == 'node' && inputs.lint_command != '' }}
+        run: ${{ inputs.lint_command }}
+
+  # ── Typecheck (Node / TypeScript only) ─────────────────────────────────────
+  typecheck:
+    name: Typecheck
+    runs-on: ubuntu-24.04
+    if: ${{ inputs.language == 'node' }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_directory }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Set up Node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: ${{ inputs.package_manager }}
+
+      - name: Install Node dependencies
+        run: |
+          case "${{ inputs.package_manager }}" in
+            npm)  npm ci ;;
+            yarn) yarn install --frozen-lockfile ;;
+            pnpm) pnpm install --frozen-lockfile ;;
+          esac
+
+      - name: tsc --noEmit
+        run: npx tsc --noEmit
+
+  # ── Unit Tests ──────────────────────────────────────────────────────────────
+  test:
+    name: Unit Tests
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_directory }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      # ── Go ─────────────────────────────────────────────────────────────────
+      - name: Set up Go
+        if: ${{ inputs.language == 'go' }}
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: ${{ inputs.go_version }}
+          cache: true
+          cache-dependency-path: ${{ inputs.working_directory }}/go.sum
+
+      - name: Configure Go private module access
+        if: ${{ inputs.language == 'go' && secrets.GOPRIVATE_TOKEN != '' }}
+        run: |
+          git config --global url."https://x-access-token:${{ secrets.GOPRIVATE_TOKEN }}@github.com/".insteadOf "https://github.com/"
+
+      - name: Test (Go default)
+        if: ${{ inputs.language == 'go' && inputs.test_command == '' }}
+        run: go test -race -count=1 -timeout=5m ./...
+
+      - name: Test (Go override)
+        if: ${{ inputs.language == 'go' && inputs.test_command != '' }}
+        run: ${{ inputs.test_command }}
+
+      # ── Node ───────────────────────────────────────────────────────────────
+      - name: Set up Node
+        if: ${{ inputs.language == 'node' }}
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: ${{ inputs.package_manager }}
+
+      - name: Install Node dependencies
+        if: ${{ inputs.language == 'node' }}
+        run: |
+          case "${{ inputs.package_manager }}" in
+            npm)  npm ci ;;
+            yarn) yarn install --frozen-lockfile ;;
+            pnpm) pnpm install --frozen-lockfile ;;
+          esac
+
+      - name: Test (Node default)
+        if: ${{ inputs.language == 'node' && inputs.test_command == '' }}
+        run: npm test
+
+      - name: Test (Node override)
+        if: ${{ inputs.language == 'node' && inputs.test_command != '' }}
+        run: ${{ inputs.test_command }}
+
+  # ── Build ───────────────────────────────────────────────────────────────────
+  build:
+    name: Build
+    runs-on: ubuntu-24.04
+    needs: [lint, test, typecheck]
+    if: ${{ always() && !failure() && !cancelled() }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_directory }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      # ── Go ─────────────────────────────────────────────────────────────────
+      - name: Set up Go
+        if: ${{ inputs.language == 'go' }}
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: ${{ inputs.go_version }}
+          cache: true
+          cache-dependency-path: ${{ inputs.working_directory }}/go.sum
+
+      - name: Configure Go private module access
+        if: ${{ inputs.language == 'go' && secrets.GOPRIVATE_TOKEN != '' }}
+        run: |
+          git config --global url."https://x-access-token:${{ secrets.GOPRIVATE_TOKEN }}@github.com/".insteadOf "https://github.com/"
+
+      - name: Build (Go default)
+        if: ${{ inputs.language == 'go' && inputs.build_command == '' }}
+        run: go build -v ./...
+
+      - name: Build (Go override)
+        if: ${{ inputs.language == 'go' && inputs.build_command != '' }}
+        run: ${{ inputs.build_command }}
+
+      # ── Node ───────────────────────────────────────────────────────────────
+      - name: Set up Node
+        if: ${{ inputs.language == 'node' }}
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: ${{ inputs.package_manager }}
+
+      - name: Install Node dependencies
+        if: ${{ inputs.language == 'node' }}
+        run: |
+          case "${{ inputs.package_manager }}" in
+            npm)  npm ci ;;
+            yarn) yarn install --frozen-lockfile ;;
+            pnpm) pnpm install --frozen-lockfile ;;
+          esac
+
+      - name: Build (Node default)
+        if: ${{ inputs.language == 'node' && inputs.build_command == '' }}
+        run: npm run build
+
+      - name: Build (Node override)
+        if: ${{ inputs.language == 'node' && inputs.build_command != '' }}
+        run: ${{ inputs.build_command }}
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: build-${{ github.sha }}
+          path: |
+            ${{ inputs.working_directory }}/dist
+            ${{ inputs.working_directory }}/bin
+            ${{ inputs.working_directory }}/build
+          if-no-files-found: warn
+          retention-days: 7
